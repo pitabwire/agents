@@ -1,8 +1,8 @@
 ---
 name: flutter-patterns
 description: Production-grade Flutter patterns for building scalable, offline-first, resource-efficient applications with clean architecture, Riverpod 3.0 state management, and Drift database.
-version: "1.0"
-last_updated: "2026-02-26"
+version: "1.3"
+last_updated: "2026-06-28"
 self_updating: true
 ---
 
@@ -40,6 +40,18 @@ Apply these patterns when building, reviewing, or refactoring Flutter applicatio
 - **Riverpod 3.0** for state management
 - **ConnectRPC** for API connectivity (type-safe, streaming support)
 - **OpenID Connect** for authentication with secure token management
+
+## Library-First Implementation
+
+Before writing functionality, inspect the Dart and Flutter SDKs, current project packages, generated code, and established dependencies.
+
+- Use existing APIs when they meet correctness, security, performance, maintenance, and platform requirements.
+- Prefer configuration, composition, extensions, or thin adapters over recreating package behavior.
+- Do not hand-roll routing, state management, persistence, serialization, authentication, deep linking, retries, synchronization, cryptography, connectivity, background scheduling, or responsive primitives already supplied by the selected libraries.
+- Add a package only after checking existing dependencies and confirming maintenance, platform support, licensing, binary-size impact, and lifecycle cost.
+- Write custom functionality only for a verified gap; document the gap and keep the custom surface minimal, resource-efficient, and thoroughly tested.
+
+For Antinvestor applications, inspect `/home/j/code/antinvestor/common/ui_core` and the current `antinvestor_ui_core` package before implementing shared UI or application infrastructure. Reuse its theme and design tokens, admin/entity pages, analytics dashboards and charts, permission manifests and guards, auth/role/tenancy/audit context, navigation and route modules, API and paginated-stream helpers, responsive layouts, logging, badges, forms, money display, breadcrumbs, headers, and signature widgets. Verify current exports in `lib/antinvestor_ui_core.dart`; do not rely only on this summary.
 
 ---
 
@@ -718,6 +730,70 @@ Future<TaskServiceClient> taskServiceClient(Ref ref) async {
   );
 }
 ```
+
+### Tenant Context Interceptor (Cross-Tenant Administration)
+
+For admin consoles where internal users (root-tenant owners) can switch tenant context:
+
+```dart
+// core/services/tenant_interceptor.dart
+import 'package:connectrpc/connect.dart' as connect;
+
+/// Injects X-Tenant-Id / X-Partition-Id headers when the effective tenant
+/// differs from the JWT default. Frame's EnrichTenancyClaims on the server
+/// picks these up for users with the "internal" role.
+connect.Interceptor tenantContextInterceptor({
+  required TenantContext Function() getEffectiveContext,
+  required TenantContext Function() getJwtContext,
+}) {
+  return <I extends Object, O extends Object>(connect.AnyFn<I, O> next) {
+    return (connect.Request<I, O> req) {
+      final jwt = getJwtContext();
+      final effective = getEffectiveContext();
+      if (effective.tenantId.isNotEmpty &&
+          effective.partitionId.isNotEmpty &&
+          (effective.tenantId != jwt.tenantId ||
+              effective.partitionId != jwt.partitionId)) {
+        req.headers['X-Tenant-Id'] = effective.tenantId;
+        req.headers['X-Partition-Id'] = effective.partitionId;
+        if (effective.accessId.isNotEmpty) {
+          req.headers['X-Access-Id'] = effective.accessId;
+        }
+      }
+      return next(req);
+    };
+  };
+}
+```
+
+Wire into client providers via `additionalInterceptors`:
+```dart
+final tenantInterceptorProvider = Provider<List<connect.Interceptor>>((ref) {
+  final jwt = ref.watch(jwtTenantContextProvider);
+  final jwtCtx = jwt.whenOrNull(data: (ctx) => ctx);
+  if (jwtCtx == null || !jwtCtx.isInternal) return const [];
+  return [
+    tenantContextInterceptor(
+      getEffectiveContext: () => ref.read(effectiveTenantProvider),
+      getJwtContext: () => jwtCtx,
+    ),
+  ];
+});
+
+// Pass to each client:
+return newTenancyClient(
+  createTransport: createTransportFactory(),
+  tokenManager: tokenManager,
+  onTokenRefresh: onTokenRefresh,
+  additionalInterceptors: ref.watch(tenantInterceptorProvider),
+);
+```
+
+**Key points:**
+- Only active for users with `"internal"` role (root-tenant owners/admins)
+- Non-internal users never send override headers (server ignores them anyway)
+- `TenantContext.isInternal` checks `roles.contains('internal')`
+- Context switching UI lives on the partition detail page, not a global picker
 
 ### Certificate Pinning
 
@@ -3295,6 +3371,9 @@ class AppLogger {
 
 ## Checklist Before Committing
 
+- [ ] Existing SDK, Flutter, generated-code, and project package functionality reused before custom implementation
+- [ ] `antinvestor_ui_core` inspected before adding shared UI, auth, routing, permission, analytics, responsive, or API infrastructure
+- [ ] Any custom replacement for package functionality has a documented compatibility or correctness gap
 - [ ] All providers use `@riverpod` annotation
 - [ ] All models use `@freezed` annotation
 - [ ] Database streams used for reactive UI
