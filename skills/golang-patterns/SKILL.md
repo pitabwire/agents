@@ -1,8 +1,8 @@
 ---
 name: golang-patterns
-description: Idiomatic Go patterns using the Frame framework (github.com/pitabwire/frame), Connect RPC, and pitabwire/util conventions. Use when writing, reviewing, refactoring, or scaffolding Go code. Enforces three-layer architecture (handlers/business/repository), Frame abstractions for all infrastructure (database, cache, queue, HTTP, logging, telemetry), hard setup-vs-runtime process split (migrate/permissions only in Cloud Run setup Jobs), client-level HTTP timeouts (never per-call micro-budgets), data.BaseModel for all models, datastore.BaseRepository for all repositories, util.Log(ctx) for all logging, and Connect RPC for all APIs. Also use when creating new Go projects or services (Frame blueprint scaffolding).
-version: "2.6"
-last_updated: "2026-07-30"
+description: Idiomatic Go patterns using the Frame framework (github.com/pitabwire/frame), Connect RPC, and pitabwire/util conventions. Use when writing, reviewing, refactoring, or scaffolding Go code. Enforces three-layer architecture (handlers/business/repository), Frame abstractions for all infrastructure (database, cache, queue, HTTP, logging, telemetry), hard setup-vs-runtime process split (migrate, permissions, notification templates, and Trustage schedules only in Cloud Run setup Jobs), client-level HTTP timeouts (never per-call micro-budgets), data.BaseModel for all models, datastore.BaseRepository for all repositories, portable GORM with no database locks (conditional updates, unique constraints, idempotent writes), util.Log(ctx) for all logging, Connect RPC for all APIs, and no ad-hoc goroutines or in-process schedulers. Also use when creating new Go projects or services (Frame blueprint scaffolding).
+version: "2.7"
+last_updated: "2026-12-08"
 self_updating: true
 ---
 
@@ -16,7 +16,8 @@ self_updating: true
 3. Connect RPC conventions change
 4. Project structure conventions evolve
 5. New anti-patterns are discovered
-6. Setup vs runtime bootstrap (migrate/permissions) conventions change
+6. Setup vs runtime bootstrap (migrate/permissions/schedules) conventions change
+7. Coordination (locks vs data), store portability, or scheduling (Trustage) conventions change
 
 **HOW to update:**
 1. Edit this SKILL.md using the Edit tool
@@ -33,9 +34,9 @@ Read these on-demand when working in the corresponding area:
 
 | Area | File | When to read |
 |------|------|-------------|
-| Frame service init, **setup vs runtime**, async (events/queue/workerpool) | [references/frame-architecture.md](references/frame-architecture.md) | Setting up services, choosing async patterns, bootstrap Jobs |
+| Frame service init, **setup vs runtime**, async (events/queue/workerpool), **Trustage schedules** | [references/frame-architecture.md](references/frame-architecture.md) | Setting up services, choosing async patterns, bootstrap Jobs, periodic work |
 | Connect RPC handlers, clients, streaming, error codes | [references/connect-rpc.md](references/connect-rpc.md) | Implementing or consuming APIs |
-| BaseModel, BaseRepository, custom queries | [references/models-repositories.md](references/models-repositories.md) | Defining models or data access |
+| BaseModel, BaseRepository, custom queries, **portable claims** | [references/models-repositories.md](references/models-repositories.md) | Defining models, data access, or coordination without locks |
 | Logging, tracing, metrics with util.Log and telemetry | [references/observability.md](references/observability.md) | Adding logging, tracing, or metrics |
 | HTTP client patterns with frame | [references/http-client.md](references/http-client.md) | Making HTTP requests or creating API clients |
 | Frame blueprint, project structure, asset files | [references/scaffolding.md](references/scaffolding.md) | Creating new projects or services |
@@ -147,7 +148,7 @@ func NewJobRepository(dbPool pool.Pool) JobRepository {
 }
 ```
 
-Use raw `pool.Pool` only for complex aggregations/joins not supported by BaseRepository.
+Use raw `pool.Pool` only for complex aggregations/joins not supported by BaseRepository. Those queries stay on the GORM builder and stay free of dialect-specific SQL (no `FOR UPDATE`, `SKIP LOCKED`, or advisory locks). See rule 11.
 
 ### 4. All logging uses util.Log(ctx)
 
@@ -268,17 +269,18 @@ Frame services have **two process modes**. Do not blur them with PreStart hooks,
 
 | Mode | How it runs | Allowed work |
 |------|-------------|--------------|
-| **Setup** | Cloud Run **Job** `argv = ["setup"]` / `DO_SETUP=true` | One-time only: DB migrate, permission manifest registration, other Frame setup steps |
-| **Runtime** | Cloud Run **Service** | HTTP/RPC requests + **queue consumers** (+ domain reapers that process existing state) |
+| **Setup** | Cloud Run **Job** `argv = ["setup"]` / `DO_SETUP=true` | One-time only: DB migrate, permission manifest registration, notification templates, Trustage workflow sync |
+| **Runtime** | Cloud Run **Service** | HTTP/RPC requests + **queue consumers**. A periodic pass runs only when Trustage calls a Connect RPC |
 
 **Rules**
 
-1. **Setup is the only place for one-time bootstrap** — schema migrations and permission publishing live in Frame’s setup plan (`ShouldRunSetup` → `RunSetupForProcess`).
-2. **Runtime never migrates and never re-registers permissions.** Wire `frame.WithPermissionRegistration` **only** on the setup early-return path, not on the runtime `Init` that serves traffic.
+1. **Setup is the only place for one-time bootstrap** — schema migrations, permission publishing, notification templates, and Trustage workflow sync live in Frame’s setup plan (`ShouldRunSetup` → `RunSetupForProcess`).
+2. **Runtime never migrates, never re-registers permissions, and never starts a scheduler.** Wire `frame.WithPermissionRegistration` **only** on the setup early-return path, not on the runtime `Init` that serves traffic.
 3. **Setup path must exit early** — after `RunSetupForProcess`, `return`. Do not build peer clients, Connect handlers, or queue consumers before deciding setup vs runtime.
 4. **Recover by re-running the setup Job**, not hand-rolled POSTs to `/_internal/register/permissions` or random `go` one-offs.
 5. **One SA owns one permission namespace** — JWT `service_account_id` / SA `name` must match the namespace (e.g. `service_loans`). Multi-service binaries register **only** the descriptor their SA owns (e.g. limits: `LimitsAdminService` only; identity: `IdentityService` only — not Field under identity).
 6. **Frame keeps one setup step named `permissions`** — a second `WithPermissionRegistration` overwrites the first; never stack descriptors unless you intentionally replace the step.
+7. **Periodic schedules register in setup and fire through Trustage** — see rule 12. Runtime does not run reaper loops.
 
 **Canonical `main.go` shape**
 
@@ -290,6 +292,7 @@ ctx, svc := frame.NewServiceWithContext(tmpCtx,
 svc.Setup().RegisterFunc(setup.NameMigrate, func(ctx context.Context) error {
     return repository.Migrate(ctx, svc.DatastoreManager(), cfg.GetDatabaseMigrationPath())
 })
+svc.Setup().RegisterFunc("workflows", syncTrustageWorkflows) // SyncFromFS; see rule 12
 defer svc.Stop(ctx)
 
 // Setup Job only: migrate + permissions, then exit.
@@ -325,15 +328,39 @@ Ops recovery: `gcloud run jobs execute {app}-migrate` (or cloudrun-ship). Never 
 
 Full detail: [references/frame-architecture.md](references/frame-architecture.md#setup-vs-runtime-hard-split), [references/permissions-authorization.md](references/permissions-authorization.md#permission-manifest-registration-setup-only). Deployments: `cloud.deployment` `docs/FRAME_CLOUDRUN_APP.md`.
 
+### 11. No database locks — correctness comes from the data
+
+Application code does not take database locks: no advisory locks (`pg_advisory_lock`, `pg_try_advisory_xact_lock`), no `SELECT … FOR UPDATE` / `SKIP LOCKED` (including GORM `clause.Locking`), and no transaction held open to coordinate work. Locks make correctness depend on whichever process still holds them, instead of a scalable data setup, and they tie the service to Postgres.
+
+Use GORM portably. Business paths do not embed database-specific SQL, so the store can be ported. Get correctness from the data:
+
+| Mechanism | Use |
+|-----------|-----|
+| Idempotent operations | Same key, same result |
+| Optimistic claim | `Where("id = ? AND state = ?", id, pending).Updates(...)` and `RowsAffected == 1`, or a version column |
+| Dedup | Unique constraint |
+| Retention | Batched idempotent deletes |
+
+Example: [references/models-repositories.md](references/models-repositories.md#portable-coordination).
+
+### 12. Periodic work is Trustage — no ad-hoc goroutines
+
+Schedules are registered idempotently on the setup path (`ShouldRunSetup`), beside migrations, permissions, and notification templates, with `github.com/antinvestor/service-trustage/client/workflows.SyncFromFS` on embedded workflow JSON. Trustage calls a Connect RPC; that call runs one synchronous pass under the caller’s context.
+
+In-process scheduler loops, `time.Ticker`, and `WithBackgroundConsumer` timers are forbidden. So are bare `go func` and tickers inside goroutines. Bounded parallelism inside a request stays on `workerpool`. In-memory housekeeping (rate-limiter bucket cleanup) runs lazily on the request path.
+
+Reference implementation: `antinvestor/service-fintech` `pkg/trustage/sync.go` and `apps/limits`. Detail: [references/frame-architecture.md](references/frame-architecture.md#scheduled-work-trustage).
+
 ---
 
 ## Async Processing Decision
 
 ```
-Need async? → Survives restart? → YES: Frame Queue
-                                → NO: Bounded parallel? → YES: WorkerPool
-                                                        → NO: Fast <100ms? → YES: Frame Events
-                                                                           → NO: Frame Queue
+Need async? → Periodic or scheduled? → YES: Trustage (setup SyncFromFS; one synchronous Connect pass per fire)
+                                    → Survives restart? → YES: Frame Queue
+                                                        → NO: Bounded parallel? → YES: WorkerPool
+                                                                                → NO: Fast <100ms? → YES: Frame Events
+                                                                                                   → NO: Frame Queue
 ```
 
 See [references/frame-architecture.md](references/frame-architecture.md) for full decision tree and code patterns.
@@ -403,6 +430,9 @@ func initResources(_ context.Context) []definition.TestResource {
 | Async job | `workerpool.SubmitJob()` |
 | Internal event | `eventsMan.Emit()` |
 | Database | `datastore.BaseRepository` |
+| Claim a row / dedup | Conditional `Updates` + `RowsAffected == 1`, or a unique constraint |
+| Periodic job | Trustage schedule registered in setup; one Connect pass per fire |
+| In-memory cleanup | Lazy on the request path |
 | Auth claims | `security.ClaimsFromContext()` |
 | Test suite | `frametests.FrameBaseTestSuite` |
 
@@ -437,23 +467,24 @@ func initResources(_ context.Context) []definition.TestResource {
 | Manual `TenantID` field | Embed `data.BaseModel` |
 | Repository without interface | Define interface + struct |
 | SQL inline in business logic | Create repository method |
+| Dialect-specific SQL in a business path (`pg_advisory_lock`, `FOR UPDATE`, `SKIP LOCKED`) | Portable GORM in the repository; conditional update, version column, or unique constraint |
+| Long-held lock transaction | Short conditional write; correctness lives in the row |
 
 ### Architecture
 
 | Don't | Do Instead |
 |-------|-----------|
 | Business logic in handlers | Move to business layer |
-| Raw goroutines for critical work | `workerpool.SubmitJob()` |
+| Bare `go func`, ticker goroutine, in-process scheduler, `WithBackgroundConsumer` timer | `workerpool` for bounded in-request work; Trustage for periodic work (one synchronous Connect pass); lazy cleanup on the request path; setup steps for one-time config |
 | External API in Frame Events | Use Frame Queue |
 | `internal/` for shared code | `pkg/` for shared packages |
 | `panic` for errors | Return errors |
 | REST for service-to-service | Connect RPC |
-| Migrate / permission register on runtime start | Setup Job (`ShouldRunSetup` + `RunSetupForProcess`) only |
+| Migrate / permission register / workflow sync on runtime start | Setup Job (`ShouldRunSetup` + `RunSetupForProcess`) only |
 | `WithPermissionRegistration` on runtime `Init` | Wire only on the setup early-return path |
 | Build peer clients/handlers before setup check | Early-exit setup **before** runtime wiring |
 | Second `WithPermissionRegistration` (overwrites step) | One owner descriptor per process SA |
 | Hand-rolled curl/scripts for permission bootstrap | Re-run Cloud Run setup Job |
-| Ad-hoc “go routines” / one-off jobs for one-time config | Registered Frame setup steps executed by the Job |
 
 ### Timeouts & outbound I/O
 
@@ -492,6 +523,11 @@ func initResources(_ context.Context) []definition.TestResource {
 - [ ] All models embed `data.BaseModel` with `TableName()` method
 - [ ] All repositories use `datastore.BaseRepository` or raw pool with interface
 - [ ] Three-layer architecture: handlers -> business -> repository
+- [ ] No advisory locks, `FOR UPDATE` / `SKIP LOCKED` / `clause.Locking`, or long-held lock transactions
+- [ ] Multi-writer coordination is a conditional update, version column, or unique constraint
+- [ ] No database-specific SQL in business paths (GORM in the repository)
+- [ ] Periodic work is a Trustage workflow registered in setup; the RPC is one synchronous pass
+- [ ] No bare `go func`, ticker goroutines, or `WithBackgroundConsumer` timers; in-memory cleanup is lazy on the request path
 - [ ] All errors wrapped with context (`fmt.Errorf("...: %w", err)`)
 - [ ] Using `util.IDString()` for ID generation
 - [ ] Optional steps soft-fail via control flow (log + continue), not nested deadline budgets
