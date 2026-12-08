@@ -6,7 +6,9 @@
 2. [Model Patterns](#model-patterns)
 3. [BaseRepository](#baserepository)
 4. [Repository Patterns](#repository-patterns)
-5. [Anti-Patterns](#anti-patterns)
+5. [SQL Migrations](#sql-migrations)
+6. [Portable Coordination](#portable-coordination)
+7. [Anti-Patterns](#anti-patterns)
 
 ---
 
@@ -99,7 +101,7 @@ func (r *Repo) TransitionTo(state RepoState) error {
 
 ## BaseRepository
 
-All repositories must use `datastore.BaseRepository[T]` for standard CRUD. Use raw `pool.Pool` only for complex aggregations/joins.
+All repositories must use `datastore.BaseRepository[T]` for standard CRUD. Use raw `pool.Pool` only for complex aggregations/joins. Those queries stay on the GORM builder — no dialect-specific SQL. See [Portable coordination](#portable-coordination).
 
 ```go
 // FORBIDDEN
@@ -198,7 +200,7 @@ func (r *jobRepository) GetByIdempotencyKey(ctx context.Context, key string) (*m
 
 ### Raw Pool for Complex Queries
 
-Only use raw pool access for aggregations, complex joins, etc.:
+Only use raw pool access for aggregations and complex joins. Keep the query on the GORM builder (`Table` / `Select` / `Where`). Do not drop to `FOR UPDATE`, `SKIP LOCKED`, advisory functions, or other dialect SQL:
 
 ```go
 type planMediaRepository struct {
@@ -266,6 +268,44 @@ Idempotency cheatsheet: tables/extensions → `IF NOT EXISTS`; indexes → `CREA
 
 ---
 
+## Portable Coordination
+
+Application code does not take database locks. No advisory locks (`pg_advisory_lock`, `pg_try_advisory_xact_lock`), no `SELECT … FOR UPDATE` / `SKIP LOCKED` (including GORM `clause.Locking`), and no transaction held open across peer calls to keep a lock. Locks make correctness depend on whichever process still holds them, instead of a scalable data setup, and they tie the service to Postgres.
+
+Business paths do not embed database-specific raw SQL. Repositories use GORM so the store can be ported. Correctness comes from the data:
+
+| Mechanism | Pattern |
+|-----------|---------|
+| Idempotent operation | The same key produces the same row. A repeat is a no-op or a conditional update, not a second insert |
+| Optimistic claim | `Where("id = ? AND state = ?", id, pending).Updates(...)` and require `RowsAffected == 1`. A version column is the same idea: `Where("id = ? AND version = ?", id, version)` |
+| Dedup | Unique constraint. A duplicate-key error means the row already exists; load it |
+| Retention | Batched idempotent delete, repeated until a short batch: `Where("created_at < ?", before).Limit(n).Delete(...)`. Deleting a row that is already gone is success |
+
+The claim belongs on the repository interface. `RowsAffected == 0` means another caller already moved the row; do not retry under a lock.
+
+```go
+const (
+    pending = "pending"
+    running = "running"
+)
+
+// ClaimPending moves state pending → running for this id only.
+// claimed is false when another caller already took the row.
+func (r *jobRepository) ClaimPending(ctx context.Context, id string) (bool, error) {
+    result := r.Pool().DB(ctx, false).Model(&models.Job{}).
+        Where("id = ? AND state = ?", id, pending).
+        Updates(map[string]any{"state": running})
+    if result.Error != nil {
+        return false, fmt.Errorf("claim pending job: %w", result.Error)
+    }
+    return result.RowsAffected == 1, nil
+}
+```
+
+Read the primary (`DB(ctx, false)`) for the claim. A replica read can miss a row that was just written.
+
+---
+
 ## Anti-Patterns
 
 | Don't | Do Instead |
@@ -274,6 +314,8 @@ Idempotency cheatsheet: tables/extensions → `IF NOT EXISTS`; indexes → `CREA
 | Manual `TenantID string` field | Use `data.BaseModel` |
 | Manual `CreatedAt time.Time` | Use `data.BaseModel` |
 | Raw SQL in business logic | Create repository method |
+| Dialect-specific SQL (`pg_advisory_lock`, `pg_try_advisory_xact_lock`, `FOR UPDATE`, `SKIP LOCKED`, `clause.Locking`) | Portable GORM: conditional update, version column, or unique constraint |
+| Long-held lock transaction | Short conditional write; do not hold a transaction across peer calls |
 | Repository without interface | Define interface + struct |
 | Repository returning `any` | Return concrete types |
 | `psql -U postgres` a live schema change | Add a migration; the migrator applies it as the app role (consistent ownership, repeatable deploy) |
