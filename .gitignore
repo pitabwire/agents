@@ -1,3 +1,5 @@
 WORK_STATE.md
 SHARED_TASK_NOTES.md
 skills/synced/
+__pycache__/
+*.pyc
