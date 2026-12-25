@@ -1,8 +1,8 @@
 ---
 name: rebac-authorization
 description: "Comprehensive guide for the Relationship-Based Access Control (ReBAC) authorization system built on Ory Keto. Covers the three-plane model (data access, functional roles, per-resource access), contextual constraints (time/location), explicit per-namespace service account permissions, Keto tuple builders, OPL namespaces with permits, partition inheritance, ResourceAccessChecker, middleware, and event-driven tuple management. Use when working on authorization, permissions, access control, Keto tuples, constraints, or service bot access in the antinvestor platform."
-version: "6.7"
-last_updated: "2026-08-06"
+version: "6.8"
+last_updated: "2026-12-25"
 self_updating: true
 ---
 
@@ -276,6 +276,24 @@ If partition has a parent:
 
 ### At Role Assignment (`business/access.go`)
 - `service_tenancy:path#<role> ← profile_user:profileID`
+
+### Declarative Access Bootstrap (setup Job only, `business/access_bootstrap.go`)
+- `ACCESS_BOOTSTRAP_GRANTS` = JSON `[{partition_id, contact | profile_id, role}]` (deploy repo: SOPS Secret
+  `tenancy-access-bootstrap`, setup Job env). Empty/unset = no grants; unknown JSON fields are refused.
+- Setup bootstrap step 2 (after tenancy manifest registration, before root tuples): a `contact` is resolved
+  in-cluster via profile `GetByContact` and never logged (logs identify a grant by its index); then
+  `CreateAccess` + `CreateAccessRole` (AccessBusiness built without an events manager, rows
+  `created_by=service_tenancy:setup:access_bootstrap`), then the tuples are written synchronously with
+  `AuthzAccessSyncEvent.SyncAccess` (setup never calls `Service.Run`, so queue publishers are not running and
+  events would be lost).
+- Idempotent: an existing access/role is left alone; the tuple sync is a set write. Grants are re-applied on
+  every setup run, i.e. every tenancy release — a role or access removed through the access screens comes back
+  unless the grant is also removed from `ACCESS_BOOTSTRAP_GRANTS`.
+- Unknown contact/profile/partition/role or an incomplete entry is skipped, counted and logged
+  (`tenancy.access_bootstrap.grants{outcome}`), not a failed Job; storage and Keto errors fail it after the
+  other bootstrap steps have run. A grant on the root partition is refused unless
+  `ACCESS_BOOTSTRAP_ALLOW_ROOT=true`.
+- This is how the first human owner/admin of a partition is created (no human holds `permission_grant` otherwise).
 
 ---
 
