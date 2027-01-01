@@ -52,6 +52,13 @@ Notes:
 - The action checks that every named track exists in Play Console and fails if
   one is missing. Create the closed (`alpha`) and open (`beta`) testing tracks
   in Play Console before the first automated multi-track release.
+- **Draft apps:** a brand-new Play app in draft state rejects `completed`
+  releases on `alpha`, `beta` and `production` with `Only releases with status
+  draft may be created on draft app`; `internal` still accepts `completed`.
+  Complete the Play Console app-content checklist and publish a testing
+  release to leave draft state. A pipeline should still keep the internal
+  upload live and warn/skip the blocked tracks instead of failing every build
+  (see Chat's staging workflow).
 - Pin the action by commit SHA where the repository already does so; use the
   same version across updates in that repository.
 - Every upload needs a strictly increasing Android `versionCode`, unique across
@@ -65,8 +72,9 @@ Notes:
   (`tracks: internal,alpha,beta` on `v*.*.*` tags).
 - Tradeflow: `stawi-org/service-tradeflow/.github/workflows/android-release.yml`
   (`tracks: internal,alpha,beta` by default on tag pushes and manual runs).
-- Chat: `stawilabs/chat/.github/workflows/staging.yml`
-  (`tracks: internal,alpha,beta` on main pushes).
+- Chat: `stawilabs/chat/.github/workflows/staging.yml` uploads internal, then
+  copies the same release to `alpha` and `beta` on main pushes (with a warning
+  while the Play app is still in draft state).
 
 When adding a new mobile app or release workflow, follow this pattern from the
 start. If a repository has a staging pipeline, put the multi-track testing
